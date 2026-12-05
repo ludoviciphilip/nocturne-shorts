@@ -1,0 +1,9 @@
+[Unit]
+Description=Nocturne Files: upload and schedule today's Shorts (YouTube Data API)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/nocturne-shorts
+ExecStartPre=%h/Projects/nocturne-shorts/.venv/bin/python nocturne_shorts.py scan
+ExecStart=%h/Projects/nocturne-shorts/.venv/bin/python nocturne_shorts.py run
