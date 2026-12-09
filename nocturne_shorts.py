@@ -14,6 +14,10 @@ Commands (run with .venv/bin/python nocturne_shorts.py <cmd>):
                 scheduled publish time in the next free slots (config slots), never before the long
                 episode is public (not_before). Uploaded files move to QUEUE_DIR/sent/. Logged in log.txt.
   skip <text> / unskip <text>   remove/return Shorts whose id contains <text>
+  longo <projDir> --at ISO [--case KEY] [--dry]
+                uploads a finished long episode (build/*_final.mp4) as PRIVATE scheduled for --at, with the
+                title, description and thumbnail A from <projDir>/description.txt; refuses if the title is
+                already on the channel. Captions: YouTube's automatic ones. A/B tests and end screens: Studio.
 Local files (never committed): client_secret.json, token.json, config.json, fila.json, eps.json, log.txt.
 """
 import argparse
@@ -342,6 +346,81 @@ def cmd_run(a):
         save(FILA, F)
 
 
+# ---------- long episodes ----------
+def read_package(proj):
+    """title, description and thumbnail A from the editor's <proj>/description.txt"""
+    txt = (proj / 'description.txt').read_text(encoding='utf-8')
+    lines = txt.splitlines()
+    title = next(lines[i + 1].strip() for i, l in enumerate(lines) if l.startswith('TITLE'))
+    k = next(i for i, l in enumerate(lines) if 'DESCRIÇÃO' in l or 'DESCRIPTION' in l)
+    while k + 1 < len(lines) and (not lines[k + 1].strip() or set(lines[k + 1].strip()) == {'='}):
+        k += 1
+    desc = '\n'.join(lines[k + 1:]).strip()
+    m = re.search(r'^A:\s*(\S+\.(?:jpg|png))', txt, re.M)
+    thumb = proj / 'thumbs' / m.group(1) if m else None
+    return title, desc, thumb
+
+
+def small_thumb(f):
+    """the API takes thumbnails up to 2 MB: re-encode as JPEG if needed"""
+    if f.stat().st_size < 2_000_000:
+        return f
+    import subprocess
+    out = HERE / 'thumb_upload.jpg'
+    for q in (3, 5, 8):
+        subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(f), '-vf', 'scale=1280:-2', '-q:v', str(q), str(out)], check=True)
+        if out.stat().st_size < 2_000_000:
+            return out
+    sys.exit('thumbnail still over 2 MB')
+
+
+def cmd_longo(a):
+    """upload a finished long episode as PRIVATE, scheduled for --at, with its thumbnail A"""
+    c = cfg()
+    proj = Path(a.proj).expanduser().resolve()
+    title, desc, thumb = read_package(proj)
+    vids = sorted((proj / 'build').glob('*_final.mp4'))
+    if not vids:
+        sys.exit(f'no build/*_final.mp4 in {proj}')
+    video = vids[0]
+    ns = registry()
+    C = ns['CASES'].get(a.case, {}) if a.case else {}
+    tags = [t for t in dict.fromkeys(C.get('tags', []) + ns['BASE_TAGS']) if 'short' not in t.lower()]
+    while len(', '.join(tags)) > 480:
+        tags.pop()
+    at = dt.datetime.fromisoformat(a.at).replace(tzinfo=tz(c))
+    problems = [p for p, bad in [('title > 100 chars', len(title) > 100), ('description > 5000 chars', len(desc) > 5000),
+                                 ('"<" or ">" in title/description', bool(re.search('[<>]', title + desc))),
+                                 ('publish time in the past', at < dt.datetime.now(tz(c)) + dt.timedelta(minutes=30)),
+                                 ('thumbnail not found', not (thumb and thumb.exists()))] if bad]
+    print(f'video : {video} ({video.stat().st_size / 1e9:.2f} GB)\ntitle : {title}\nat    : {at.isoformat()}\n'
+          f'thumb : {thumb}\ntags  : {", ".join(tags)}\ndesc  : {len(desc)} chars, {desc.count(chr(10)) + 1} lines')
+    if problems:
+        sys.exit('NOT uploading: ' + '; '.join(problems))
+    if a.dry:
+        return
+    yt = service()
+    dup = [u for u in channel_uploads(yt) if same_title(title, u['title'])]
+    if dup:
+        sys.exit(f'already on the channel: https://youtu.be/{dup[0]["id"]} ({dup[0]["title"]}); nothing uploaded')
+    it = {'title': title, 'description': desc, 'tags': tags, 'file': str(video), 'case': a.case or ''}
+    log(f'long upload started: {video.name} -> {at.isoformat()}')
+    r = upload(yt, it, at.isoformat(), c, {})
+    vid = r['id']
+    log(f'scheduled long {at.isoformat()}: {proj.name} -> https://youtu.be/{vid} ("{title}")')
+    from googleapiclient.http import MediaFileUpload
+    try:
+        t = small_thumb(thumb)
+        yt.thumbnails().set(videoId=vid, media_body=MediaFileUpload(str(t), mimetype='image/jpeg' if t.suffix == '.jpg' else 'image/png')).execute()
+        log(f'thumbnail set: {thumb.name}')
+    except Exception as e:
+        log(f'ERROR thumbnail for {vid}: {str(e)[:300]} (set it by hand in Studio)')
+    if a.case:   # the Shorts of this case link to it right away
+        E = load(EPS, {})
+        E[a.case] = {'video_id': vid, 'title': title, 'fixed': True}
+        save(EPS, E)
+
+
 def cmd_status(a):
     c = cfg()
     F = load(FILA, {'items': []})
@@ -372,9 +451,14 @@ def main():
     r = sp.add_parser('run'); r.add_argument('--max', type=int); r.add_argument('--dry', action='store_true')
     r.add_argument('--at', help='explicit times (ISO, comma-separated), e.g. 2026-12-06T08:00,2026-12-06T20:00')
     sp.add_parser('skip').add_argument('id'); sp.add_parser('unskip').add_argument('id')
+    lg = sp.add_parser('longo', help='upload a finished long episode, scheduled')
+    lg.add_argument('proj', help="editor project folder (with description.txt, build/*_final.mp4, thumbs/)")
+    lg.add_argument('--at', required=True, help='publish time, local ISO, e.g. 2026-12-11T18:00')
+    lg.add_argument('--case', help='build_queue.py CASES key (tags + Shorts link), e.g. zodiac')
+    lg.add_argument('--dry', action='store_true')
     a = ap.parse_args()
     cfg()
-    {'auth': cmd_auth, 'scan': cmd_scan, 'sync': cmd_sync, 'status': cmd_status, 'run': cmd_run,
+    {'auth': cmd_auth, 'scan': cmd_scan, 'sync': cmd_sync, 'status': cmd_status, 'run': cmd_run, 'longo': cmd_longo,
      'skip': cmd_skip, 'unskip': lambda a: cmd_skip(a, 'pending')}[a.cmd](a)
 
 

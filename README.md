@@ -41,3 +41,13 @@ cp systemd/nocturne-shorts.* ~/.config/systemd/user/ && systemctl --user enable 
 Local files never committed: `client_secret.json`, `token.json`, `config.json`, `fila.json`, `eps.json`, `log.txt`.
 
 MIT License.
+
+## Long episodes
+
+```
+.venv/bin/python nocturne_shorts.py longo <projectDir> --at 2026-12-11T18:00 --case zodiac [--dry]
+```
+
+Uploads `build/*_final.mp4` as **private, scheduled** for `--at`, with the title, description and thumbnail A
+read from `<projectDir>/description.txt`. It refuses if a video with that title is already on the channel.
+Captions are left to YouTube's automatic ones; thumbnail A/B tests and end screens are not in the API and stay in Studio.
